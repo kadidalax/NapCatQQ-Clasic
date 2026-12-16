@@ -1,0 +1,187 @@
+# License: see repository LICENSE (NapCat Limited Redistribution License).
+# Maintainer: kadidalax.
+# Mirror an already verified GHCR manifest to Docker Hub without rebuilding.
+# Nothing is built: the manifests are copied verbatim, so the per-platform
+# digests are unchanged. The layers themselves are still uploaded to Docker Hub,
+# because a digest in another registry can only be copied, not referenced.
+name: NapCatQQ-clasic Docker Hub mirror
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published version to mirror, e.g. 4.18.42'
+        required: true
+        type: string
+      extra_tags:
+        description: 'Extra Docker Hub tags, space separated (e.g. "latest")'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+# Never run two mirrors at once.
+concurrency:
+  group: clasic-dockerhub-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Copy the tested multi-arch manifest to Docker Hub
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CI: 'true'
+      # The tested image on GHCR. Change only if that package moves.
+      SOURCE_IMAGE: ghcr.io/kadidalax/napcatqq-clasic
+      # Docker Hub repository name. This is the ONLY place to change the image
+      # name; the namespace always comes from the DOCKERHUB_USERNAME secret.
+      DEST_REPO_NAME: napcatqq-clasic
+    steps:
+      - name: Validate version input as data, never shell source
+        id: meta
+        env:
+          RELEASE_INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          raw="$(printf '%s' "$RELEASE_INPUT" | tr -d '[:space:]')"
+          version="${raw#v}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Unsupported version input '${raw}'. Expected 4.18.42 or v4.18.42."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Mirroring ${SOURCE_IMAGE}:${version} to Docker Hub"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Sign in to GHCR to read the source manifest
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+
+      - name: Verify the source manifest and record per-platform digests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          src="${SOURCE_IMAGE}:${VERSION}"
+          if ! docker buildx imagetools inspect "$src" --raw > /tmp/source-index.json 2>/tmp/source-index.err; then
+            echo "::error::Cannot read ${src}. Publish this version to GHCR first."
+            cat /tmp/source-index.err
+            exit 1
+          fi
+          # Refuse to mirror anything that is not a tested multi-arch index.
+          node -e '
+            const fs = require("node:fs");
+            const index = JSON.parse(fs.readFileSync("/tmp/source-index.json", "utf8"));
+            const okTypes = new Set([
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+            ]);
+            if (!okTypes.has(index.mediaType)) {
+              throw new Error("Source is not a multi-arch index: " + index.mediaType);
+            }
+            const map = {};
+            for (const entry of index.manifests || []) {
+              if (!entry.platform) continue;
+              map[entry.platform.os + "/" + entry.platform.architecture] = entry.digest;
+            }
+            for (const required of ["linux/amd64", "linux/arm64"]) {
+              if (!map[required]) {
+                throw new Error("Missing verified platform " + required + "; found " + Object.keys(map).join(", "));
+              }
+            }
+            fs.writeFileSync("/tmp/source-platforms.json", JSON.stringify(map, null, 2) + "\n");
+            console.log("source platforms: " + JSON.stringify(map));
+          '
+
+      - name: Sign in to Docker Hub only after the source manifest is verified
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Copies the index verbatim: nothing is rebuilt and no runtime test is
+      # skipped. The layers ARE uploaded to Docker Hub, because a digest in
+      # another registry can only be copied, not referenced.
+      - name: Copy the exact index to Docker Hub
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          EXTRA_TAGS: ${{ inputs.extra_tags }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          dest="${DOCKERHUB_USERNAME}/${DEST_REPO_NAME}"
+          args=()
+          for tag in ${VERSION} ${EXTRA_TAGS}; do
+            if ! printf '%s' "$tag" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$|^latest$'; then
+              echo "::error::Refusing unsafe Docker Hub tag: '${tag}'"
+              exit 1
+            fi
+            args+=(--tag "${dest}:${tag}")
+          done
+          src="${SOURCE_IMAGE}:${VERSION}"
+          echo "docker buildx imagetools create ${args[*]} ${src}"
+          docker buildx imagetools create "${args[@]}" "$src"
+
+      - name: Confirm every platform digest matches and the image is anonymously pullable
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          dest="${DOCKERHUB_USERNAME}/${DEST_REPO_NAME}"
+          # Ask the registry over plain HTTP with NO credentials. A 200 on the
+          # manifest is proof the repository is public, and unlike overriding
+          # DOCKER_CONFIG it cannot disturb the buildx state set up above.
+          auth_code="$(curl -sS -o /tmp/token.json -w '%{http_code}' \
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${dest}:pull")"
+          if [ "$auth_code" != "200" ]; then
+            echo "::error::Anonymous pull token request for ${dest} returned HTTP ${auth_code}. Body follows."
+            cat /tmp/token.json
+            exit 1
+          fi
+          token="$(node -e 'const t=JSON.parse(require("node:fs").readFileSync("/tmp/token.json","utf8")).token;if(!t){process.exit(1)}process.stdout.write(t)')" \
+            || { echo "::error::No token in the Docker Hub auth response."; cat /tmp/token.json; exit 1; }
+          code="$(curl -sS -o /tmp/dest-index.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${token}" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+            "https://registry-1.docker.io/v2/${dest}/manifests/${VERSION}")"
+          if [ "$code" != "200" ]; then
+            echo "::error::Anonymous manifest read of ${dest}:${VERSION} returned HTTP ${code}. Create the repository as Public, or set its visibility to Public in Docker Hub."
+            exit 1
+          fi
+          node -e '
+            const fs = require("node:fs");
+            const source = JSON.parse(fs.readFileSync("/tmp/source-platforms.json", "utf8"));
+            const dest = JSON.parse(fs.readFileSync("/tmp/dest-index.json", "utf8"));
+            const map = {};
+            for (const entry of dest.manifests || []) {
+              if (!entry.platform) continue;
+              map[entry.platform.os + "/" + entry.platform.architecture] = entry.digest;
+            }
+            const problems = [];
+            for (const [key, digest] of Object.entries(source)) {
+              if (map[key] !== digest) problems.push(key + ": expected " + digest + ", got " + (map[key] || "<missing>"));
+            }
+            if (problems.length) {
+              throw new Error("Docker Hub content differs from the tested GHCR image:\n" + problems.join("\n"));
+            }
+            fs.writeFileSync("/tmp/summary.md", [
+              "## Docker Hub mirror",
+              "",
+              "- Image: `docker.io/" + process.env.DOCKERHUB_USERNAME + "/" + process.env.DEST_REPO_NAME + ":" + process.env.VERSION + "`",
+              "- Nothing rebuilt: per-platform manifest digests are identical to the tested GHCR image",
+              ...Object.entries(map).map(([k, v]) => "- " + k + ": `" + v + "`"),
+              "- Anonymous pull: PASS (verified over the registry HTTP API, no credentials)",
+              "",
+            ].join("\n"));
+            console.log("Per-platform digests match the tested GHCR image.");
+          '
+          cat /tmp/summary.md >> "$GITHUB_STEP_SUMMARY"
